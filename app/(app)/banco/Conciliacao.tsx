@@ -207,6 +207,7 @@ export default function Conciliacao() {
           isOut ? contasPagar : contasReceber,
           txAmount(tx),
           txDate(tx),
+          txDescription(tx),
         );
         if (contas.length === 0) {
           novoSemMatch.push(tx);

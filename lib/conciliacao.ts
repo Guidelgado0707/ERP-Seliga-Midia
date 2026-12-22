@@ -39,7 +39,19 @@ export type ContaCandidata = {
   data_vencimento: string;
   /** data da baixa, quando a conta já foi marcada como paga/recebida na mão */
   data_baixa?: string | null;
+  descricao?: string;
+  fornecedor?: string | null;
+  cliente?: string | null;
 };
+
+const semAcento = (s: string) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
+
+/** Quantas palavras do lançamento (ex: "ANDRE ... FEITOZA") aparecem no nome/descrição da conta. */
+function nomesEmComum(c: ContaCandidata, textoTx: string) {
+  const palavras = (s: string) => new Set(semAcento(s).split(/[^a-z0-9]+/).filter((p) => p.length >= 4));
+  const daConta = palavras(`${c.descricao ?? ""} ${c.fornecedor ?? ""} ${c.cliente ?? ""}`);
+  return [...palavras(textoTx)].filter((p) => daConta.has(p)).length;
+}
 
 function distancia(c: ContaCandidata, dataTx: string) {
   const v = Math.abs(diffDias(c.data_vencimento, dataTx));
@@ -54,19 +66,22 @@ export function acharCandidatos<T extends ContaCandidata>(
   pool: T[],
   valorTx: number,
   dataTx: string,
+  textoTx = "",
 ): { contas: T[]; aproximado: boolean } {
-  const porData = (a: T, b: T) => distancia(a, dataTx) - distancia(b, dataTx);
+  // empate de valor (ex: pró-labore igual pra dois sócios): primeiro quem tem o nome, depois a data
+  const melhor = (a: T, b: T) =>
+    nomesEmComum(b, textoTx) - nomesEmComum(a, textoTx) || distancia(a, dataTx) - distancia(b, dataTx);
   const iguais = pool.filter(
     (c) =>
       Math.abs(Number(c.valor) - valorTx) < 0.01 &&
       (!c.data_baixa || distancia(c, dataTx) <= JANELA_DIAS),
   );
-  if (iguais.length > 0) return { contas: iguais.sort(porData), aproximado: false };
+  if (iguais.length > 0) return { contas: iguais.sort(melhor), aproximado: false };
   const proximos = pool.filter((c) => {
     const v = Number(c.valor);
     return v > 0 && Math.abs(v - valorTx) / v <= TOLERANCIA_APROX && distancia(c, dataTx) <= JANELA_DIAS;
   });
-  return { contas: proximos.sort(porData), aproximado: true };
+  return { contas: proximos.sort(melhor), aproximado: true };
 }
 
 type LancamentoBanco = {
@@ -251,8 +266,6 @@ export async function desfazerBaixa(supabase: SupabaseClient, tabela: Tabela, co
     .eq("id", contaId);
   if (error) throw new Error(error.message);
 }
-
-const semAcento = (s: string) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
 
 /**
  * Pró-labore pago cujo Pix já foi registrado pelo Banco: usa essa conta em vez de criar outra.
