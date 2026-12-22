@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback } from "react";
 import { createClient } from "@/lib/supabaseClient";
+import { darBaixa, desfazerBaixa } from "@/lib/conciliacao";
 import { StatCard, StatusBadge } from "@/components/Card";
 import { currentMonthValue, monthValueRange, monthLabel } from "@/lib/dateUtils";
 
@@ -155,15 +156,20 @@ export default function ProjetoJCPage() {
   }
 
   async function marcarComoPago(id: string) {
-    await supabase
-      .from("contas_pagar")
-      .update({ status: "pago", data_pagamento: new Date().toISOString().slice(0, 10), pago_em: new Date().toISOString() })
-      .eq("id", id);
+    try {
+      await darBaixa(supabase, "contas_pagar", id, (msg) => window.confirm(msg));
+    } catch (e) {
+      alert(`Não consegui dar baixa: ${(e as Error).message}`);
+    }
     load();
   }
 
   async function desfazerPagamento(id: string) {
-    await supabase.from("contas_pagar").update({ status: "pendente", data_pagamento: null, pago_em: null }).eq("id", id);
+    try {
+      await desfazerBaixa(supabase, "contas_pagar", id);
+    } catch (e) {
+      alert(`Não consegui desfazer: ${(e as Error).message}`);
+    }
     load();
   }
 
@@ -174,15 +180,20 @@ export default function ProjetoJCPage() {
   }
 
   async function marcarComoRecebido(id: string) {
-    await supabase
-      .from("contas_receber")
-      .update({ status: "recebido", data_recebimento: new Date().toISOString().slice(0, 10), recebido_em: new Date().toISOString() })
-      .eq("id", id);
+    try {
+      await darBaixa(supabase, "contas_receber", id, (msg) => window.confirm(msg));
+    } catch (e) {
+      alert(`Não consegui dar baixa: ${(e as Error).message}`);
+    }
     load();
   }
 
   async function desfazerRecebimento(id: string) {
-    await supabase.from("contas_receber").update({ status: "pendente", data_recebimento: null, recebido_em: null }).eq("id", id);
+    try {
+      await desfazerBaixa(supabase, "contas_receber", id);
+    } catch (e) {
+      alert(`Não consegui desfazer: ${(e as Error).message}`);
+    }
     load();
   }
 

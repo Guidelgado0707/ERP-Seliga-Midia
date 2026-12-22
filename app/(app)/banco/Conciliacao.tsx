@@ -2,6 +2,7 @@
 
 import { useState, useCallback } from "react";
 import { createClient } from "@/lib/supabaseClient";
+import { JANELA_DIAS, acharCandidatos, momentoTx, somarDias } from "@/lib/conciliacao";
 import type { C6Transaction } from "@/lib/c6bank";
 import { useBancoPinToken } from "./PinGate";
 
@@ -16,11 +17,6 @@ function addDays(dateStr: string, n: number) {
   const d = new Date(dateStr + "T00:00:00");
   d.setDate(d.getDate() + n);
   return d.toISOString().slice(0, 10);
-}
-function diffDias(a: string, b: string) {
-  const da = new Date(a + "T00:00:00").getTime();
-  const db = new Date(b + "T00:00:00").getTime();
-  return Math.round((da - db) / (1000 * 60 * 60 * 24));
 }
 function fmtDate(s?: string) {
   if (!s) return "—";
@@ -67,15 +63,14 @@ type ContaRow = {
   valor: number;
   data_vencimento: string;
   observacoes?: string | null;
+  // preenchida quando a conta já foi marcada como paga/recebida na mão, mas ainda não está
+  // ligada ao extrato — conciliar só cria o vínculo, sem lançar de novo
+  data_baixa?: string | null;
 };
 
 // aproximado = valor do banco difere um pouco do valor da conta (retenção na fonte, taxa,
 // valor estimado que fechou diferente...). Sugerido pra não virar avulso duplicado.
 type Candidato = { tipo: "pagar" | "receber"; conta: ContaRow; aproximado?: boolean };
-
-// match aproximado: até 5% de diferença (retenção tributária é 5%) e até 15 dias do vencimento
-const TOLERANCIA_APROX = 0.0501;
-const JANELA_DIAS_APROX = 15;
 
 type Sugestao = { tx: C6Transaction; candidatos: Candidato[] };
 
@@ -157,8 +152,11 @@ export default function Conciliacao() {
       setJaConciliadosCount(conciliados.length);
       setIgnoradosTx(ignorados);
 
-      // contas em aberto candidatas (ainda não conciliadas)
-      const [pagarRes, receberRes] = await Promise.all([
+      // contas candidatas: em aberto + as já baixadas na mão perto do período (sem vínculo com o
+      // extrato). Sem estas últimas, o Pix caía em "sem conta" e virava lançamento repetido.
+      const baixaDe = somarDias(start, -JANELA_DIAS);
+      const baixaAte = somarDias(end, JANELA_DIAS);
+      const [pagarRes, receberRes, pagasRes, recebidasRes] = await Promise.all([
         supabase
           .from("contas_pagar")
           .select("id, descricao, fornecedor, valor, data_vencimento, observacoes")
@@ -169,9 +167,25 @@ export default function Conciliacao() {
           .select("id, descricao, cliente, valor, data_vencimento, observacoes")
           .in("status", ["pendente", "atrasado"])
           .is("banco_referencia", null),
+        supabase
+          .from("contas_pagar")
+          .select("id, descricao, fornecedor, valor, data_vencimento, observacoes, data_baixa:data_pagamento")
+          .eq("status", "pago")
+          .is("banco_referencia", null)
+          .gte("data_pagamento", baixaDe)
+          .lte("data_pagamento", baixaAte),
+        supabase
+          .from("contas_receber")
+          .select("id, descricao, cliente, valor, data_vencimento, observacoes, data_baixa:data_recebimento")
+          .eq("status", "recebido")
+          .is("banco_referencia", null)
+          .gte("data_recebimento", baixaDe)
+          .lte("data_recebimento", baixaAte),
       ]);
-      const contasPagar: ContaRow[] = pagarRes.data ?? [];
-      const contasReceber: ContaRow[] = receberRes.data ?? [];
+      const erroContas = pagarRes.error ?? receberRes.error ?? pagasRes.error ?? recebidasRes.error;
+      if (erroContas) throw new Error(erroContas.message);
+      const contasPagar = [...(pagarRes.data ?? []), ...(pagasRes.data ?? [])] as ContaRow[];
+      const contasReceber = [...(receberRes.data ?? []), ...(recebidasRes.data ?? [])] as ContaRow[];
       setTodasPagar(contasPagar);
       setTodasReceber(contasReceber);
 
@@ -188,49 +202,20 @@ export default function Conciliacao() {
       const novoSemMatch: C6Transaction[] = [];
 
       for (const tx of pendentes) {
-        const valorTx = txAmount(tx);
         const isOut = tx.operation_type === "OUTGOING";
-        const pool = isOut ? contasPagar : contasReceber;
-        const brutos = pool.filter((c) => Math.abs(Number(c.valor) - valorTx) < 0.01);
-        const dataTx = txDate(tx);
-
-        if (brutos.length === 0) {
-          // sem valor igual: tenta valor próximo (até 5%, perto do vencimento) antes de mandar pra "sem conta"
-          const proximos = pool
-            .filter((c) => {
-              const v = Number(c.valor);
-              return (
-                v > 0 &&
-                Math.abs(v - valorTx) / v <= TOLERANCIA_APROX &&
-                Math.abs(diffDias(c.data_vencimento, dataTx)) <= JANELA_DIAS_APROX
-              );
-            })
-            .sort(
-              (a, b) =>
-                Math.abs(diffDias(a.data_vencimento, dataTx)) -
-                Math.abs(diffDias(b.data_vencimento, dataTx))
-            );
-          if (proximos.length === 0) {
-            novoSemMatch.push(tx);
-          } else {
-            novasSugestoes.push({
-              tx,
-              candidatos: proximos.map((c) => ({ tipo: isOut ? "pagar" : "receber", conta: c, aproximado: true })),
-            });
-          }
-          continue;
-        }
-
-        const ordenados = [...brutos].sort(
-          (a, b) =>
-            Math.abs(diffDias(a.data_vencimento, dataTx)) -
-            Math.abs(diffDias(b.data_vencimento, dataTx))
+        const { contas, aproximado } = acharCandidatos(
+          isOut ? contasPagar : contasReceber,
+          txAmount(tx),
+          txDate(tx),
         );
-
-        novasSugestoes.push({
-          tx,
-          candidatos: ordenados.map((c) => ({ tipo: isOut ? "pagar" : "receber", conta: c })),
-        });
+        if (contas.length === 0) {
+          novoSemMatch.push(tx);
+        } else {
+          novasSugestoes.push({
+            tx,
+            candidatos: contas.map((c) => ({ tipo: isOut ? "pagar" : "receber", conta: c, aproximado })),
+          });
+        }
       }
 
       setSugestoes(novasSugestoes);
@@ -320,7 +305,8 @@ export default function Conciliacao() {
       // e o Painel usam pra decidir o mês) — editável no form, pode ser diferente
       // do dia real da transação (ex: pago em 28/09 mas competência é outubro).
       const data = avulsoForm.data || txDate(tx) || new Date().toISOString().slice(0, 10);
-      const nowIso = new Date().toISOString();
+      // hora real do lançamento (não a do clique): o saldo do Painel só soma o que é posterior ao ajuste
+      const momento = momentoTx(tx);
       const descricao = (avulsoForm.descricao || txDescription(tx) || "Lançamento avulso").slice(0, 200);
       const nome = avulsoForm.nome.trim() || null;
       const categoria_id = avulsoForm.tipo === "operacional" && avulsoForm.categoria_id ? avulsoForm.categoria_id : null;
@@ -336,7 +322,7 @@ export default function Conciliacao() {
           valor,
           data_vencimento: data,
           data_pagamento: data,
-          pago_em: nowIso,
+          pago_em: momento,
           status: "pago",
           origem: avulsoForm.origem,
           categoria_id,
@@ -350,7 +336,7 @@ export default function Conciliacao() {
           valor,
           data_vencimento: data,
           data_recebimento: data,
-          recebido_em: nowIso,
+          recebido_em: momento,
           status: "recebido",
           origem: avulsoForm.origem,
           categoria_id,
@@ -399,21 +385,35 @@ export default function Conciliacao() {
     const statusValor = candidato.tipo === "pagar" ? "pago" : "recebido";
     const dataEntrada = txDate(tx) || new Date().toISOString().slice(0, 10);
 
-    const { error: updErr } = await supabase
+    const { data: atualizadas, error: updErr } = await supabase
       .from(tabela)
       .update({
-        status: statusValor,
-        [campoData]: dataEntrada,
-        [campoEm]: new Date().toISOString(),
+        // já baixada na mão: mantém a data (e o mês na DRE), só liga ao extrato
+        ...(candidato.conta.data_baixa ? {} : { status: statusValor, [campoData]: dataEntrada }),
+        [campoEm]: momentoTx(tx),
         banco_referencia: ref,
         ...(ajuste ?? {}),
       })
-      .eq("id", candidato.conta.id);
+      .eq("id", candidato.conta.id)
+      .is("banco_referencia", null) // nunca toma a conta de outro lançamento já conciliado
+      .select("id");
 
-    if (!updErr) {
-      setSugestoes((prev) => prev.filter((s) => txRef(s.tx) !== ref));
+    if (updErr) {
+      alert(`Falha ao confirmar: ${updErr.message}`);
+    } else if ((atualizadas ?? []).length === 0) {
+      alert("Esta conta já foi ligada a outro lançamento ou mudou. Clique em Buscar lançamentos de novo.");
     } else {
-      setError(`Falha ao confirmar: ${updErr.message}`);
+      // a conta usada sai das outras sugestões, pra não ser confirmada duas vezes
+      const id = candidato.conta.id;
+      const restantes = sugestoes
+        .filter((s) => txRef(s.tx) !== ref)
+        .map((s) => ({ ...s, candidatos: s.candidatos.filter((c) => c.conta.id !== id) }));
+      setSugestoes(restantes.filter((s) => s.candidatos.length > 0));
+      const orfaos = restantes.filter((s) => s.candidatos.length === 0).map((s) => s.tx);
+      if (orfaos.length > 0) setSemMatch((prev) => [...prev, ...orfaos]);
+      setTodasPagar((prev) => prev.filter((c) => c.id !== id));
+      setTodasReceber((prev) => prev.filter((c) => c.id !== id));
+      setEscolha((prev) => Object.fromEntries(Object.entries(prev).filter(([, v]) => v !== id)));
     }
     setConfirmando(null);
   }
@@ -552,21 +552,29 @@ export default function Conciliacao() {
                                     <option key={c.conta.id} value={c.conta.id}>
                                       {c.conta.descricao} ({c.conta.fornecedor ?? c.conta.cliente ?? "—"}) ·{" "}
                                       venc. {fmtDate(c.conta.data_vencimento)}
+                                      {c.conta.data_baixa ? ` · já baixada em ${fmtDate(c.conta.data_baixa)}` : ""}
                                     </option>
                                   ))}
                                 </optgroup>
                                 {outras.length > 0 && (
-                                  <optgroup label="Outras contas em aberto">
+                                  <optgroup label="Outras contas">
                                     {outras.map((c) => (
                                       <option key={c.id} value={c.id}>
                                         {c.descricao} ({c.fornecedor ?? c.cliente ?? "—"}) ·{" "}
                                         {fmtBRL(Number(c.valor))} · venc.{" "}
                                         {fmtDate(c.data_vencimento)}
+                                        {c.data_baixa ? ` · já baixada em ${fmtDate(c.data_baixa)}` : ""}
                                       </option>
                                     ))}
                                   </optgroup>
                                 )}
                               </select>
+                              {contaEscolhida.data_baixa && (
+                                <p className="text-[11px] text-muted mt-1">
+                                  Já está {isOut ? "paga" : "recebida"} nas contas. Confirmar só liga ao extrato, sem
+                                  lançar de novo.
+                                </p>
+                              )}
                               {!bate && (
                                 <p className="text-[11px] text-amber-700 mt-1">
                                   ⚠ valor da conta ({fmtBRL(valorConta)}) diferente do banco (

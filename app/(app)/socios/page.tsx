@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback, useMemo } from "react";
 import { createClient } from "@/lib/supabaseClient";
+import { aproveitarPixDoSocio } from "@/lib/conciliacao";
 
 type Socio = { id: string; nome: string; percentual_participacao: number; ativo: boolean };
 type Distribuicao = {
@@ -161,6 +162,34 @@ export default function SociosPage() {
     return (criada?.id as string) ?? null;
   }
 
+  // Conta a pagar do pró-labore pago. Se o Pix já foi registrado pela Conciliação do Banco,
+  // aproveita aquela conta (com o usuário confirmando) em vez de criar uma segunda.
+  async function contaDoProLabore(socio: string, valor: number, vencimento: string, pagamento: string) {
+    const categoria_id = await categoriaProLaboreId();
+    const descricao = `Pró-labore - ${socio}`;
+    const existente = await aproveitarPixDoSocio(
+      supabase,
+      { socio, valor, data: pagamento, descricao, categoria_id },
+      (msg) => window.confirm(msg),
+    );
+    if (existente) return existente;
+    const { data, error } = await supabase
+      .from("contas_pagar")
+      .insert({
+        descricao,
+        categoria_id,
+        valor,
+        data_vencimento: vencimento,
+        data_pagamento: pagamento,
+        pago_em: new Date().toISOString(),
+        status: "pago",
+      })
+      .select("id")
+      .single();
+    if (error) throw new Error(error.message);
+    return data.id as string;
+  }
+
   async function handleRegistrarProLabore(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
@@ -169,42 +198,24 @@ export default function SociosPage() {
     const valorNum = Number(novoProLabore.valor);
     const data = novoProLabore.data || new Date().toISOString().slice(0, 10);
 
-    if (novoProLabore.jaPago) {
-      const categoria_id = await categoriaProLaboreId();
-      const { data: contaPagar } = await supabase
-        .from("contas_pagar")
-        .insert({
-          descricao: `Pró-labore - ${socio?.nome ?? "Sócio"}`,
-          categoria_id,
-          valor: valorNum,
-          data_vencimento: data,
-          data_pagamento: data,
-          pago_em: new Date().toISOString(),
-          status: "pago",
-        })
-        .select()
-        .single();
-
-      await supabase.from("pro_labore").insert({
-        socio_id: novoProLabore.socio_id,
-        valor: valorNum,
-        data_vencimento: data,
-        data_pagamento: data,
-        pago_em: new Date().toISOString(),
-        status: "pago",
-        conta_pagar_id: contaPagar?.id ?? null,
-      });
-    } else {
-      await supabase.from("pro_labore").insert({
-        socio_id: novoProLabore.socio_id,
-        valor: valorNum,
-        data_vencimento: data,
-        status: "pendente",
-      });
+    try {
+      const pago = novoProLabore.jaPago
+        ? {
+            data_pagamento: data,
+            pago_em: new Date().toISOString(),
+            status: "pago",
+            conta_pagar_id: await contaDoProLabore(socio?.nome ?? "Sócio", valorNum, data, data),
+          }
+        : { status: "pendente" };
+      const { error } = await supabase
+        .from("pro_labore")
+        .insert({ socio_id: novoProLabore.socio_id, valor: valorNum, data_vencimento: data, ...pago });
+      if (error) throw new Error(error.message);
+      setNovoProLabore({ socio_id: "", valor: "", data: "", jaPago: true });
+      setShowProLaboreForm(false);
+    } catch (err) {
+      alert(`Não consegui registrar o pró-labore: ${(err as Error).message}`);
     }
-
-    setNovoProLabore({ socio_id: "", valor: "", data: "", jaPago: true });
-    setShowProLaboreForm(false);
     setSaving(false);
     load();
   }
@@ -212,31 +223,21 @@ export default function SociosPage() {
   async function marcarProLaborePago(pl: ProLabore) {
     const socio = socios.find((s) => s.id === pl.socio_id);
     const hoje = new Date().toISOString().slice(0, 10);
-    const categoria_id = await categoriaProLaboreId();
-
-    const { data: contaPagar } = await supabase
-      .from("contas_pagar")
-      .insert({
-        descricao: `Pró-labore - ${socio?.nome ?? "Sócio"}`,
-        categoria_id,
-        valor: pl.valor,
-        data_vencimento: pl.data_vencimento,
-        data_pagamento: hoje,
-        pago_em: new Date().toISOString(),
-        status: "pago",
-      })
-      .select()
-      .single();
-
-    await supabase
-      .from("pro_labore")
-      .update({
-        status: "pago",
-        data_pagamento: hoje,
-        pago_em: new Date().toISOString(),
-        conta_pagar_id: contaPagar?.id ?? null,
-      })
-      .eq("id", pl.id);
+    try {
+      const conta_pagar_id = await contaDoProLabore(
+        socio?.nome ?? "Sócio",
+        Number(pl.valor),
+        pl.data_vencimento,
+        hoje,
+      );
+      const { error } = await supabase
+        .from("pro_labore")
+        .update({ status: "pago", data_pagamento: hoje, pago_em: new Date().toISOString(), conta_pagar_id })
+        .eq("id", pl.id);
+      if (error) throw new Error(error.message);
+    } catch (err) {
+      alert(`Não consegui marcar como pago: ${(err as Error).message}`);
+    }
     load();
   }
 
