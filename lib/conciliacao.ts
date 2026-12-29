@@ -6,8 +6,9 @@ import type { C6Transaction } from "./c6bank";
 
 export type Tabela = "contas_pagar" | "contas_receber";
 
-// match aproximado: até 5% de diferença (retenção tributária é 5%) e até 15 dias de distância
-export const TOLERANCIA_APROX = 0.0501;
+// match aproximado: até 6% de diferença (o imposto retido na nota chega a uns 5,2%, caso da
+// Autoline) e até 15 dias de distância
+export const TOLERANCIA_APROX = 0.06;
 export const JANELA_DIAS = 15;
 
 export function diffDias(a: string, b: string) {
